@@ -3,6 +3,7 @@ import type { LibraryInfo, TelemetryEventDetail } from '../types/findings';
 const TELEMETRY_EVENT = '__DOM_SENTINEL_TELEMETRY__';
 const READY_EVENT = '__DOM_SENTINEL_READY__';
 const RESCAN_EVENT = '__DOM_SENTINEL_RESCAN__';
+const ROUTE_CHANGE_EVENT = '__DOM_SENTINEL_ROUTE_CHANGE__';
 const MAX_SOURCE_LENGTH = 2000;
 const MAX_PREVIEW_LENGTH = 200;
 const MAX_BUFFER_SIZE = 200;
@@ -18,9 +19,12 @@ declare global {
   window.__DOM_SENTINEL_HOOKED__ = true;
 
   const telemetryBuffer: TelemetryEventDetail[] = [];
+  let lastUrl = window.location.href;
 
   const originalAddEventListener = window.addEventListener;
   const originalFnToString = Function.prototype.toString;
+  const originalPushState = history.pushState;
+  const originalReplaceState = history.replaceState;
   const maskedFunctions = new WeakMap<Function, string>();
 
   function emitTelemetry(detail: TelemetryEventDetail, buffer = true): void {
@@ -32,9 +36,26 @@ declare global {
     }
 
     try {
-      window.dispatchEvent(new CustomEvent<TelemetryEventDetail>(TELEMETRY_EVENT, { detail }));
+      window.dispatchEvent(
+        new CustomEvent<TelemetryEventDetail>(TELEMETRY_EVENT, { detail })
+      );
     } catch {
       // Fail silently to remain strictly non-intrusive
+    }
+  }
+
+  function notifyRouteChange(): void {
+    const currentUrl = window.location.href;
+    if (currentUrl === lastUrl) return;
+    lastUrl = currentUrl;
+    try {
+      window.dispatchEvent(
+        new CustomEvent(ROUTE_CHANGE_EVENT, {
+          detail: { url: currentUrl, timestamp: Date.now() },
+        })
+      );
+    } catch {
+      // Ignore dispatch errors
     }
   }
 
@@ -195,11 +216,38 @@ declare global {
     );
   };
 
+  // Hook SPA History API navigations (pushState / replaceState)
+  const wrappedPushState: typeof history.pushState = function (
+    this: History,
+    ...args: Parameters<typeof history.pushState>
+  ) {
+    const result = originalPushState.apply(this, args);
+    notifyRouteChange();
+    return result;
+  };
+
+  const wrappedReplaceState: typeof history.replaceState = function (
+    this: History,
+    ...args: Parameters<typeof history.replaceState>
+  ) {
+    const result = originalReplaceState.apply(this, args);
+    notifyRouteChange();
+    return result;
+  };
+
   // Preserve native toString() output for wrapped functions so page scripts do not break
   try {
     maskedFunctions.set(
       wrappedAddEventListener,
       originalFnToString.call(originalAddEventListener)
+    );
+    maskedFunctions.set(
+      wrappedPushState,
+      originalFnToString.call(originalPushState)
+    );
+    maskedFunctions.set(
+      wrappedReplaceState,
+      originalFnToString.call(originalReplaceState)
     );
 
     const wrappedFnToString = function (this: Function): string {
@@ -233,6 +281,18 @@ declare global {
     // Ignore if addEventListener is non-configurable
   }
 
+  try {
+    history.pushState = wrappedPushState;
+    history.replaceState = wrappedReplaceState;
+  } catch {
+    // Ignore if history methods are frozen
+  }
+
+  // Passively observe SPA browser back/forward navigations
+  originalAddEventListener.call(window, 'popstate', notifyRouteChange, {
+    passive: true,
+  });
+
   // Passively observe incoming MessageEvents using the original unwrapped addEventListener
   originalAddEventListener.call(
     window,
@@ -265,15 +325,17 @@ declare global {
     emitLibrarySnapshot();
   });
 
-  // Snapshot exposed global libraries once page scripts have loaded
-  if (document.readyState === 'complete') {
+  // Snapshot exposed global libraries immediately once DOM is parsed
+  if (document.readyState !== 'loading') {
     emitLibrarySnapshot();
   } else {
-    originalAddEventListener.call(window, 'DOMContentLoaded', () => {
-      setTimeout(emitLibrarySnapshot, 250);
-    });
-    originalAddEventListener.call(window, 'load', () => {
-      setTimeout(emitLibrarySnapshot, 400);
-    });
+    originalAddEventListener.call(
+      window,
+      'DOMContentLoaded',
+      () => {
+        emitLibrarySnapshot();
+      },
+      { once: true }
+    );
   }
 })();

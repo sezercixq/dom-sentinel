@@ -16,6 +16,15 @@ function tabKey(tabId: number): string {
   return `${KEY_PREFIX}${tabId}`;
 }
 
+function isAuditableUrl(url?: string): boolean {
+  if (!url) return false;
+  return (
+    url.startsWith('http://') ||
+    url.startsWith('https://') ||
+    url.startsWith('file://')
+  );
+}
+
 async function readTabState(tabId: number): Promise<TabAuditState | null> {
   const storage = getStorageArea();
   const key = tabKey(tabId);
@@ -83,6 +92,17 @@ function mergeFindings(existing: Finding[], incoming: Finding[]): Finding[] {
   );
 }
 
+async function triggerTabScan(tabId: number): Promise<boolean> {
+  try {
+    await chrome.tabs.sendMessage(tabId, {
+      type: 'TRIGGER_RESCAN',
+    } satisfies RuntimeMessage);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 chrome.runtime.onMessage.addListener(
   (message: RuntimeMessage, sender, sendResponse) => {
     if (!message || typeof message !== 'object') return false;
@@ -96,9 +116,9 @@ chrome.runtime.onMessage.addListener(
 
       (async () => {
         const existing = await readTabState(tabId);
-        const isSameUrl = existing?.url === message.url;
+        const keepExisting = !message.reset && existing?.url === message.url;
         const merged = mergeFindings(
-          isSameUrl ? existing.findings : [],
+          keepExisting ? existing.findings : [],
           message.findings
         );
 
@@ -128,14 +148,12 @@ chrome.runtime.onMessage.addListener(
     if (message.type === 'RESCAN_TAB') {
       (async () => {
         await clearTabState(message.tabId);
-        try {
-          await chrome.tabs.sendMessage(message.tabId, {
-            type: 'TRIGGER_RESCAN',
-          } satisfies RuntimeMessage);
-          sendResponse({ ok: true });
-        } catch {
-          sendResponse({ ok: false, error: 'Unable to reach content script on this tab.' });
-        }
+        const ok = await triggerTabScan(message.tabId);
+        sendResponse(
+          ok
+            ? { ok: true }
+            : { ok: false, error: 'Unable to reach content script on this tab.' }
+        );
       })();
       return true;
     }
@@ -144,9 +162,38 @@ chrome.runtime.onMessage.addListener(
   }
 );
 
-chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
-  if (changeInfo.status === 'loading' || changeInfo.url) {
+// Sync badge or trigger immediate scan when switching active tabs
+chrome.tabs.onActivated.addListener(({ tabId }) => {
+  (async () => {
+    const existing = await readTabState(tabId);
+    if (existing) {
+      await updateBadge(tabId, existing.findings);
+      return;
+    }
+    try {
+      const tab = await chrome.tabs.get(tabId);
+      if (isAuditableUrl(tab.url)) {
+        await triggerTabScan(tabId);
+      }
+    } catch {
+      // Tab may have closed
+    }
+  })();
+});
+
+// Clear state immediately on navigation start; ensure scan exists on load complete
+chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+  if (changeInfo.status === 'loading') {
     void clearTabState(tabId);
+    return;
+  }
+  if (changeInfo.status === 'complete' && isAuditableUrl(tab.url)) {
+    (async () => {
+      const existing = await readTabState(tabId);
+      if (!existing || existing.url !== tab.url) {
+        await triggerTabScan(tabId);
+      }
+    })();
   }
 });
 

@@ -5,7 +5,6 @@ import {
 import { runPhishingGuard } from '../analyzers/phishing-guard';
 import {
   auditDetectedLibraries,
-  observeDynamicSri,
   scanDomForSri,
 } from '../analyzers/sri-auditor';
 import {
@@ -18,11 +17,16 @@ import {
 const TELEMETRY_EVENT = '__DOM_SENTINEL_TELEMETRY__';
 const READY_EVENT = '__DOM_SENTINEL_READY__';
 const RESCAN_EVENT = '__DOM_SENTINEL_RESCAN__';
+const ROUTE_CHANGE_EVENT = '__DOM_SENTINEL_ROUTE_CHANGE__';
+const MUTATION_DEBOUNCE_MS = 300;
 
 (() => {
   const seenSignatures = new Set<string>();
   const pendingBatch: Finding[] = [];
-  let flushTimer: ReturnType<typeof setTimeout> | null = null;
+  let flushScheduled = false;
+  let pendingReset = false;
+  let mutationTimer: ReturnType<typeof setTimeout> | null = null;
+  let observerStarted = false;
 
   function getDomainLabel(): string {
     if (window.location.hostname) return window.location.hostname;
@@ -31,18 +35,19 @@ const RESCAN_EVENT = '__DOM_SENTINEL_RESCAN__';
   }
 
   function flushFindings(): void {
-    if (flushTimer !== null) {
-      clearTimeout(flushTimer);
-      flushTimer = null;
-    }
-    if (pendingBatch.length === 0) return;
+    flushScheduled = false;
+    if (pendingBatch.length === 0 && !pendingReset) return;
 
     const batch = pendingBatch.splice(0, pendingBatch.length);
+    const reset = pendingReset;
+    pendingReset = false;
+
     const payload: RuntimeMessage = {
       type: 'FINDINGS_BATCH',
       url: window.location.href,
       domain: getDomainLabel(),
       findings: batch,
+      reset,
     };
 
     try {
@@ -55,6 +60,13 @@ const RESCAN_EVENT = '__DOM_SENTINEL_RESCAN__';
     }
   }
 
+  function scheduleFlush(): void {
+    if (flushScheduled) return;
+    flushScheduled = true;
+    // Flush on next microtask so synchronous findings coalesce with zero perceptible lag
+    queueMicrotask(flushFindings);
+  }
+
   function enqueueFindings(findings: Finding[]): void {
     let added = false;
     for (const finding of findings) {
@@ -65,14 +77,54 @@ const RESCAN_EVENT = '__DOM_SENTINEL_RESCAN__';
       added = true;
     }
 
-    if (added && flushTimer === null) {
-      flushTimer = setTimeout(flushFindings, 150);
+    if (added) {
+      scheduleFlush();
     }
   }
 
   function runDomAudits(): void {
-    enqueueFindings(scanDomForSri(document));
+    if (!document.documentElement) return;
     enqueueFindings(runPhishingGuard());
+    enqueueFindings(scanDomForSri(document));
+  }
+
+  function performFullRescan(resetState = true): void {
+    seenSignatures.clear();
+    if (resetState) {
+      pendingReset = true;
+    }
+    runDomAudits();
+    window.dispatchEvent(new CustomEvent(RESCAN_EVENT));
+    scheduleFlush();
+  }
+
+  function startMutationObserver(): void {
+    if (observerStarted || !document.documentElement) return;
+    observerStarted = true;
+
+    const observer = new MutationObserver((mutations) => {
+      let relevant = false;
+      for (const mutation of mutations) {
+        if (mutation.addedNodes.length > 0) {
+          relevant = true;
+          break;
+        }
+      }
+      if (!relevant) return;
+
+      if (mutationTimer !== null) {
+        clearTimeout(mutationTimer);
+      }
+      mutationTimer = setTimeout(() => {
+        mutationTimer = null;
+        runDomAudits();
+      }, MUTATION_DEBOUNCE_MS);
+    });
+
+    observer.observe(document.documentElement, {
+      childList: true,
+      subtree: true,
+    });
   }
 
   // Listen for passive telemetry dispatched from MAIN world page-hook.ts
@@ -81,12 +133,13 @@ const RESCAN_EVENT = '__DOM_SENTINEL_RESCAN__';
     if (!detail || typeof detail !== 'object') return;
 
     if (detail.kind === 'LISTENER_REGISTERED') {
-      const findings = analyzeMessageListener({
-        sourceCode: detail.sourceCode,
-        stack: detail.stack,
-        timestamp: detail.timestamp,
-      });
-      enqueueFindings(findings);
+      enqueueFindings(
+        analyzeMessageListener({
+          sourceCode: detail.sourceCode,
+          stack: detail.stack,
+          timestamp: detail.timestamp,
+        })
+      );
     } else if (detail.kind === 'MESSAGE_RECEIVED') {
       const finding = analyzeIncomingMessage(
         {
@@ -99,46 +152,50 @@ const RESCAN_EVENT = '__DOM_SENTINEL_RESCAN__';
       );
       if (finding) enqueueFindings([finding]);
     } else if (detail.kind === 'LIBRARY_SNAPSHOT') {
-      const findings = auditDetectedLibraries(detail.libraries);
-      enqueueFindings(findings);
+      enqueueFindings(auditDetectedLibraries(detail.libraries));
     }
+  });
+
+  // Automatically re-audit on SPA route changes (pushState / replaceState / popstate)
+  window.addEventListener(ROUTE_CHANGE_EVENT, () => {
+    performFullRescan(true);
   });
 
   // Notify MAIN world hook that ISOLATED bridge is ready to receive buffered telemetry
   window.dispatchEvent(new CustomEvent(READY_EVENT));
 
-  // Run DOM-based audits once DOM is ready and observe dynamic mutations
-  function initDomObservers(): void {
+  // Immediate pass as soon as documentElement is available (zero delay)
+  if (document.documentElement) {
     runDomAudits();
-    observeDynamicSri((newFindings) => enqueueFindings(newFindings));
+    startMutationObserver();
   }
 
+  // Follow-up pass on DOMContentLoaded (no waiting for window.onload)
   if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', initDomObservers, { once: true });
-  } else {
-    initDomObservers();
+    document.addEventListener(
+      'DOMContentLoaded',
+      () => {
+        runDomAudits();
+        startMutationObserver();
+        // Flush even if 0 findings so tab state is initialized immediately
+        if (seenSignatures.size === 0) {
+          pendingReset = true;
+          scheduleFlush();
+        }
+      },
+      { once: true }
+    );
+  } else if (seenSignatures.size === 0) {
+    pendingReset = true;
+    scheduleFlush();
   }
 
-  // Secondary pass after full load for late-rendered SPA forms/scripts
-  window.addEventListener(
-    'load',
-    () => {
-      setTimeout(runDomAudits, 350);
-    },
-    { once: true }
-  );
-
-  // Handle manual Re-scan requests from the popup / service worker
+  // Handle manual Re-scan or service-worker tab-sync requests
   chrome.runtime.onMessage.addListener(
     (message: RuntimeMessage, _sender, sendResponse) => {
       if (message?.type === 'TRIGGER_RESCAN') {
-        seenSignatures.clear();
-        runDomAudits();
-        window.dispatchEvent(new CustomEvent(RESCAN_EVENT));
-        setTimeout(() => {
-          flushFindings();
-          sendResponse({ ok: true });
-        }, 200);
+        performFullRescan(true);
+        sendResponse({ ok: true });
         return true;
       }
       return false;

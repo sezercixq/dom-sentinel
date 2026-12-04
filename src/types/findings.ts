@@ -57,6 +57,7 @@ export type RuntimeMessage =
       url: string;
       domain: string;
       findings: Finding[];
+      reset?: boolean;
     }
   | {
       type: 'GET_TAB_STATE';

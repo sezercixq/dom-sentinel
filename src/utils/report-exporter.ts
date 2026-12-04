@@ -102,7 +102,7 @@ export function formatReportAsJson(state: TabAuditState): string {
   return JSON.stringify(
     {
       tool: 'DOMSentinel',
-      version: '1.0.0',
+      version: '1.1.0',
       exportedAt: new Date().toISOString(),
       target: {
         domain: state.domain,

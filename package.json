@@ -1,6 +1,6 @@
 {
   "name": "dom-sentinel",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "DOMSentinel — Passive Client-Side Runtime & Supply-Chain Security Auditor (Chrome Manifest V3)",
   "private": true,
   "type": "module",
