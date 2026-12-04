@@ -1,0 +1,157 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>DOMSentinel — Local Security Audit Test Lab</title>
+
+    <!--
+      TEST CASE 2 (Supply-Chain / SRI):
+      External third-party CDN script missing both `integrity` and `crossorigin` attributes.
+      (Uses RFC 2606 .invalid host or public CDN URL; safe, non-malicious test fixture.)
+    -->
+    <script
+      src="https://cdn.jsdelivr.net/npm/lodash@4.17.21/lodash.min.js"
+      defer
+    ></script>
+
+    <style>
+      body {
+        font-family: system-ui, -apple-system, sans-serif;
+        background: #0b1120;
+        color: #e2e8f0;
+        max-width: 780px;
+        margin: 2rem auto;
+        padding: 0 1.25rem;
+        line-height: 1.6;
+      }
+      .card {
+        background: #111827;
+        border: 1px solid #1f2d45;
+        border-radius: 10px;
+        padding: 1.25rem;
+        margin-bottom: 1.25rem;
+      }
+      h1 {
+        color: #38bdf8;
+        margin-bottom: 0.25rem;
+      }
+      h2 {
+        margin-top: 0;
+        font-size: 1.05rem;
+        color: #f8fafc;
+      }
+      code {
+        background: #090d16;
+        padding: 0.15rem 0.35rem;
+        border-radius: 4px;
+        color: #7dd3fc;
+      }
+      input {
+        display: block;
+        width: 100%;
+        max-width: 320px;
+        margin: 0.4rem 0 0.8rem;
+        padding: 0.5rem 0.65rem;
+        border-radius: 6px;
+        border: 1px solid #334155;
+        background: #090d16;
+        color: #f1f5f9;
+      }
+      button {
+        background: #0ea5e9;
+        color: #082f49;
+        border: none;
+        padding: 0.5rem 0.9rem;
+        border-radius: 6px;
+        font-weight: 600;
+        cursor: pointer;
+      }
+      #sandbox-output {
+        margin-top: 0.75rem;
+        padding: 0.75rem;
+        border-radius: 6px;
+        background: #090d16;
+        border: 1px dashed #334155;
+        font-family: monospace;
+        font-size: 0.85rem;
+      }
+    </style>
+  </head>
+  <body>
+    <h1>DOMSentinel — Vulnerable Sample Lab</h1>
+    <p>
+      This self-contained, non-malicious HTML page intentionally reproduces common
+      client-side security anti-patterns so you can verify every passive
+      detection module in <strong>DOMSentinel</strong>.
+    </p>
+
+    <section class="card">
+      <h2>1. Unvalidated <code>postMessage</code> Handler + DOM Sink</h2>
+      <p>
+        Registers a <code>window.addEventListener('message', ...)</code> listener
+        without validating <code>event.origin</code> that writes to a sandbox
+        <code>div.innerHTML</code>, plus a second listener using a weak
+        <code>.origin.includes()</code> check.
+      </p>
+      <div id="sandbox-output">Waiting for benign local message…</div>
+    </section>
+
+    <section class="card">
+      <h2>2. Supply-Chain Integrity (Missing SRI &amp; Outdated Library)</h2>
+      <p>
+        Includes an external third-party CDN <code>&lt;script&gt;</code> without
+        an <code>integrity</code> attribute and exposes a simulated legacy
+        <code>window.jQuery.fn.jquery = "3.4.1"</code> global for offline
+        outdated-library detection.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2>3. Phishing Guard (Cross-Origin Password Form)</h2>
+      <p>
+        Contains a password form targeting an external non-routable RFC 2606
+        domain (<code>https://external-auth-example.invalid/login</code>).
+        Do not submit real credentials.
+      </p>
+      <form
+        id="demo-external-login"
+        action="https://external-auth-example.invalid/login"
+        method="POST"
+        onsubmit="event.preventDefault(); alert('Submission blocked by test-lab page.');"
+      >
+        <label for="username">Demo Username</label>
+        <input id="username" name="username" type="text" placeholder="auditor@example.com" />
+
+        <label for="password">Demo Password</label>
+        <input id="password" name="password" type="password" placeholder="••••••••" />
+
+        <button type="submit">Test Form (Submission Blocked)</button>
+      </form>
+    </section>
+
+    <script>
+      // TEST CASE 1A (HIGH): Unvalidated postMessage handler with innerHTML sink
+      window.addEventListener('message', function unsafeWidgetHandler(event) {
+        var box = document.getElementById('sandbox-output');
+        if (box && typeof event.data === 'string') {
+          box.innerHTML = event.data;
+        }
+      });
+
+      // TEST CASE 1B (MEDIUM): Weak substring origin validation
+      window.addEventListener('message', function weakOriginHandler(e) {
+        if (e.origin.includes('trusted-partner.example')) {
+          console.info('[test-lab] weak origin handler received:', typeof e.data);
+        }
+      });
+
+      // TEST CASE 2B (HIGH): Simulated outdated jQuery (< 3.5.0) global for offline testing
+      window.jQuery = {
+        fn: {
+          jquery: '3.4.1',
+        },
+      };
+    </script>
+  </body>
+</html>
